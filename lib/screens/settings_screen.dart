@@ -11,10 +11,12 @@ import '../models/music_platform.dart';
 import '../services/api_service.dart';
 import '../state/app_settings.dart';
 import '../state/auth_state.dart';
+import '../state/equalizer_state.dart';
 import '../state/player_state.dart';
 import '../theme.dart';
 import '../widgets/app_toast.dart';
 import 'daily_recommend_screen.dart';
+import 'equalizer_screen.dart';
 
 /// Standalone settings page (previously a bottom sheet).
 class SettingsScreen extends StatefulWidget {
@@ -485,6 +487,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Widget build(BuildContext context) {
     final player = context.watch<PlayerState>();
     final settings = context.watch<AppSettings>();
+    final equalizer = context.watch<EqualizerState>();
 
     return Scaffold(
       backgroundColor: AppColors.bg,
@@ -537,6 +540,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
               title: '播放音质',
               value: player.quality.label,
               onTap: () => _pickQuality(player),
+            ),
+            _divider(),
+            _row(
+              icon: Icons.graphic_eq,
+              title: '均衡器',
+              value: equalizer.summary,
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const EqualizerScreen()),
+              ),
             ),
           ]),
           _sectionTitle('音乐源'),

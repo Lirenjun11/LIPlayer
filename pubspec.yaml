@@ -1,7 +1,7 @@
 name: musicplayer
 description: Cross-platform (iOS/Android) music player with login, ported from the MusicFree Vue page.
 publish_to: "none"
-version: 1.0.9+10
+version: 1.0.10+11
 
 environment:
   sdk: ">=3.3.0 <4.0.0"
@@ -23,6 +23,13 @@ dependencies:
   # In-app download of the latest IPA + hand-off to TrollStore / Files.
   path_provider: ^2.1.6
   share_plus: ^13.3.1
+
+dependency_overrides:
+  # Local fork of just_audio 0.10.6: adds a MTAudioProcessingTap equalizer
+  # (darwin/.../JustAudioEqualizer.m). Bump this fork by hand when the upstream
+  # package is upgraded — see `.workbuddy/memory/MEMORY.md`.
+  just_audio:
+    path: third_party/just_audio
 
 dev_dependencies:
   flutter_test:

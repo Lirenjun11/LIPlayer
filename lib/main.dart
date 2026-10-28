@@ -8,6 +8,7 @@ import 'app.dart';
 import 'services/api_service.dart';
 import 'state/app_settings.dart';
 import 'state/auth_state.dart';
+import 'state/equalizer_state.dart';
 import 'state/library_state.dart';
 import 'state/player_state.dart';
 
@@ -36,10 +37,13 @@ Future<void> main() async {
   final player = PlayerState(api);
   final settings = AppSettings();
   final library = LibraryState();
+  final equalizer = EqualizerState();
   // Restore the queue, play mode and playback position from the last session.
   await player.restoreState();
   await settings.load();
   await library.load();
+  // Re-applies the saved curve to the native tap before the first track loads.
+  await equalizer.load();
   api.onUnauthorized = auth.handleUnauthorized;
 
   runApp(
@@ -50,6 +54,7 @@ Future<void> main() async {
         ChangeNotifierProvider<PlayerState>.value(value: player),
         ChangeNotifierProvider<AppSettings>.value(value: settings),
         ChangeNotifierProvider<LibraryState>.value(value: library),
+        ChangeNotifierProvider<EqualizerState>.value(value: equalizer),
       ],
       child: const MusicPlayerApp(),
     ),
