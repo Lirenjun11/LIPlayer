@@ -31,6 +31,22 @@ class PlayerState extends ChangeNotifier {
   static const String _recentKey = 'music_player_recent';
   static const int recentLimit = 100;
 
+  /// Tracks handed to the engine on either side of the current one. iOS only
+  /// keeps the lock-screen skip buttons usable while the *native* queue still
+  /// has a neighbour on that side, so the forward side is deliberately long.
+  static const int _windowBehind = 2;
+  static const int _windowAhead = 4;
+
+  /// Once this few tracks remain ahead of the playhead the next block is
+  /// appended to the native queue. Appending never reloads the playing source,
+  /// so it adds no audible gap and the skip buttons never go dead.
+  static const int _appendThreshold = 3;
+  static const int _appendBlock = 6;
+
+  /// How many upcoming tracks get their stream URL resolved in the background,
+  /// so appending / rebuilding the queue needs no network round-trip.
+  static const int _prefetchDepth = 8;
+
   final ApiService api;
   final AudioPlayer _player = AudioPlayer();
 
@@ -97,6 +113,8 @@ class PlayerState extends ChangeNotifier {
   List<int> _windowIndexes = [];
   int _windowCurrent = 0;
   bool _rebuilding = false;
+  bool _appending = false;
+  bool _prefetching = false;
 
   /// Songs that already failed to resolve in this session; used to stop the
   /// auto-skip loop once the whole queue has been tried.
@@ -116,7 +134,21 @@ class PlayerState extends ChangeNotifier {
       if (wasPlaying && !isPlaying) _saveState();
       if (state.processingState == ProcessingState.completed &&
           !_handlingCompletion &&
-          !_rebuilding) {
+          !_rebuilding &&
+          !isLoadingUrl) {
+        // `completed` can arrive for the item that just ended *after* the
+        // engine already moved on to the next one. Advancing from a stale
+        // currentIndex then replays the track that just started — heard as
+        // "plays a few seconds, then starts over". Only advance when the
+        // engine is still parked on the track Dart thinks is playing.
+        final live = _liveSongIndex();
+        if (live != null && live != currentIndex) {
+          debugPrint('[player] stale completed event ignored '
+              '(engine=$live, state=$currentIndex)');
+          _onPlayerIndexChanged(_player.currentIndex);
+          notifyListeners();
+          return;
+        }
         _handlingCompletion = true;
         autoNext();
         Future.delayed(const Duration(milliseconds: 300), () {
@@ -191,15 +223,40 @@ class PlayerState extends ChangeNotifier {
     }
   }
 
+  /// Wipes every field derived from the queue.
+  ///
+  /// Called when the queue becomes empty (cleared, or its last track removed).
+  /// A partial reset is what made the lyrics page render an empty white
+  /// scaffold: it kept a `currentSong`, a duration and a playing flag for a
+  /// track that no longer existed.
+  void _resetPlaybackState() {
+    // Invalidate in-flight URL lookups and lyric fetches so they cannot
+    // resurrect a track into the freshly emptied queue.
+    _playToken++;
+    _lyricToken++;
+    currentIndex = -1;
+    currentSong = null;
+    lyrics = const [];
+    currentLyricIndex = -1;
+    lyricsLoading = false;
+    position = Duration.zero;
+    duration = Duration.zero;
+    isPlaying = false;
+    isLoadingUrl = false;
+    _windowIndexes = [];
+    _windowCurrent = 0;
+    _hasSource = false;
+    _pendingSeek = null;
+    _handlingCompletion = false;
+  }
+
   void removeFromPlaylist(int index) {
     if (index < 0 || index >= playlist.length) return;
     final wasCurrent = index == currentIndex;
     playlist.removeAt(index);
     if (playlist.isEmpty) {
-      currentIndex = -1;
-      currentSong = null;
-      _hasSource = false;
-      _player.stop();
+      _resetPlaybackState();
+      unawaited(_player.stop());
       _saveState();
       notifyListeners();
       return;
@@ -216,17 +273,21 @@ class PlayerState extends ChangeNotifier {
     }
   }
 
-  void clearPlaylist() {
+  /// Empties the queue and resets everything derived from it.
+  Future<void> clearPlaylist() async {
     playlist = [];
-    currentIndex = -1;
-    currentSong = null;
-    lyrics = const [];
-    _windowIndexes = [];
-    _windowCurrent = 0;
-    _hasSource = false;
-    _player.stop();
-    SharedPreferences.getInstance().then((p) => p.remove(_stateKey));
+    _resetPlaybackState();
     notifyListeners();
+
+    try {
+      await _player.stop();
+    } catch (e) {
+      // Stopping a player that never had a source is harmless.
+      debugPrint('[player] stop after clear failed: $e');
+    }
+    // Removing the saved session also drops the restored position, so a
+    // relaunch starts from an empty queue instead of the cleared one.
+    await _saveState();
   }
 
   void replacePlaylist(List<Song> songs) {
@@ -260,7 +321,7 @@ class PlayerState extends ChangeNotifier {
     _saveState();
     notifyListeners();
     // Fill the window when the queue was previously exhausted.
-    unawaited(_maybeExtendWindow());
+    unawaited(_appendAhead());
     return added.length;
   }
 
@@ -309,13 +370,21 @@ class PlayerState extends ChangeNotifier {
 
   // ---- Playback ------------------------------------------------------------
 
-  MediaItem _mediaItem(Song song) => MediaItem(
-        id: song.uniqueKey,
-        title: song.title.isEmpty ? '未知歌曲' : song.title,
-        artist: song.artist,
-        album: song.album.isEmpty ? null : song.album,
-        artUri: song.artwork.isNotEmpty ? Uri.parse(song.artwork) : null,
-      );
+  MediaItem _mediaItem(Song song) {
+    // Carry the best known length into the media item: the lock screen / car
+    // display reads the duration from here, and a null or metadata-only value
+    // is what made it disagree with the player. The decoded length wins as soon
+    // as the engine reports it.
+    final known = durationOf(song);
+    return MediaItem(
+      id: song.uniqueKey,
+      title: song.title.isEmpty ? '未知歌曲' : song.title,
+      artist: song.artist,
+      album: song.album.isEmpty ? null : song.album,
+      artUri: song.artwork.isNotEmpty ? Uri.parse(song.artwork) : null,
+      duration: known > Duration.zero ? known : null,
+    );
+  }
 
   /// Resolves a stream URL (cached when possible). `strict` walks the quality
   /// ladder down so the current track still plays when its tier is unavailable.
@@ -358,25 +427,41 @@ class PlayerState extends ChangeNotifier {
   /// appear and let playback continue while the app is suspended.
   Future<bool> _loadWindow(int index, int token,
       {Duration initialPosition = Duration.zero}) async {
-    const radius = 2;
-    final start = (index - radius).clamp(0, playlist.length - 1);
-    final end = (index + radius).clamp(0, playlist.length - 1);
+    final start = (index - _windowBehind).clamp(0, playlist.length - 1);
+    final end = (index + _windowAhead).clamp(0, playlist.length - 1);
+
+    // The current track is the critical path: resolve it alone, then fetch the
+    // neighbours concurrently. Sequential requests made the whole window wait
+    // for N round-trips, which is what stalled the lock-screen skip buttons.
+    final currentUrl = await _resolveUrl(playlist[index], token, strict: true);
+    if (token != _playToken) return false;
+    if (currentUrl == null || currentUrl.isEmpty) return false;
+
+    final neighbourIndexes = <int>[];
+    for (var i = start; i <= end; i++) {
+      if (i != index) neighbourIndexes.add(i);
+    }
+    final neighbourUrls = await Future.wait(
+      neighbourIndexes.map((i) => _resolveUrl(playlist[i], token)),
+    );
+    if (token != _playToken) return false;
+
+    final resolved = <int, String>{index: currentUrl};
+    for (var k = 0; k < neighbourIndexes.length; k++) {
+      final url = neighbourUrls[k];
+      if (url != null && url.isNotEmpty) resolved[neighbourIndexes[k]] = url;
+    }
 
     final sources = <AudioSource>[];
     final indexes = <int>[];
     var currentPos = -1;
-
     for (var i = start; i <= end; i++) {
-      final song = playlist[i];
-      final isCurrent = i == index;
-      final url = await _resolveUrl(song, token, strict: isCurrent);
-      if (token != _playToken) return false;
-      if (url == null || url.isEmpty) {
-        if (isCurrent) return false;
-        continue;
-      }
-      if (isCurrent) currentPos = sources.length;
-      sources.add(AudioSource.uri(Uri.parse(url), tag: _mediaItem(song)));
+      final url = resolved[i];
+      if (url == null) continue;
+      if (i == index) currentPos = sources.length;
+      sources.add(
+        AudioSource.uri(Uri.parse(url), tag: _mediaItem(playlist[i])),
+      );
       indexes.add(i);
     }
 
@@ -402,8 +487,24 @@ class PlayerState extends ChangeNotifier {
     return true;
   }
 
-  Future<void> playAt(int index) async {
+  Future<void> playAt(int index, {bool restart = false}) async {
     if (index < 0 || index >= playlist.length) return;
+    // Duplicate request for the track that is already playing. A stale
+    // auto-advance / completion event landing here reloaded the song from 0,
+    // which is heard as "plays a few seconds, then starts over". Callers that
+    // really want a restart (quality switch, single-track repeat, music-source
+    // heal) pass restart: true.
+    if (!restart &&
+        index == currentIndex &&
+        _hasSource &&
+        !isLoadingUrl &&
+        !_rebuilding &&
+        _player.currentIndex != null) {
+      debugPrint('[player] playAt($index) skipped: track is already playing');
+      _pendingSeek = null;
+      if (!_player.playing) unawaited(_player.play());
+      return;
+    }
     // Only the restored track resumes from the saved position.
     final restoreSeek = index == currentIndex ? _pendingSeek : null;
     _pendingSeek = null;
@@ -441,6 +542,7 @@ class PlayerState extends ChangeNotifier {
       _fetchLyric(currentSong!, token);
       unawaited(_fetchSongDetail(currentSong!, token));
       _saveState();
+      unawaited(_prefetchAhead());
     } catch (e) {
       if (token == _playToken) onError?.call('播放失败: $e');
     } finally {
@@ -514,7 +616,9 @@ class PlayerState extends ChangeNotifier {
     _saveState();
     onPlatformChanged?.call(target.platform);
     onError?.call('音乐源已失效，已切换到「${target.platform}」');
-    await playAt(index);
+    // Same playlist slot but a different song behind it: must reload.
+    _hasSource = false;
+    await playAt(index, restart: true);
     return true;
   }
 
@@ -589,6 +693,14 @@ class PlayerState extends ChangeNotifier {
     return false;
   }
 
+  /// Playlist index the audio engine is actually playing, or null when the
+  /// engine index cannot be mapped (window not loaded yet / stale mapping).
+  int? _liveSongIndex() {
+    final live = _player.currentIndex;
+    if (live == null || live < 0 || live >= _windowIndexes.length) return null;
+    return _windowIndexes[live];
+  }
+
   /// Keeps Dart state in sync when the engine advances by itself: automatic
   /// track transitions and the lock-screen / headset skip buttons.
   void _onPlayerIndexChanged(int? playerIndex) {
@@ -622,28 +734,84 @@ class PlayerState extends ChangeNotifier {
     _fetchLyric(currentSong!, _playToken);
     unawaited(_fetchSongDetail(currentSong!, _playToken));
     _saveState();
-    unawaited(_maybeExtendWindow());
+    unawaited(_appendAhead());
+    unawaited(_prefetchAhead());
   }
 
-  /// Rebuilds the window once the current track reaches its edge, resuming at
-  /// the same position so the re-load is inaudible.
-  Future<void> _maybeExtendWindow() async {
-    if (!_hasSource || _rebuilding || isLoadingUrl) return;
-    final pos = _windowIndexes.indexOf(currentIndex);
-    if (pos < 0) return;
-    if (pos > 0 && pos < _windowIndexes.length - 1) return;
+  /// Appends the next block of tracks to the native queue before the playhead
+  /// reaches the end of the loaded window.
+  ///
+  /// This is what keeps the iOS lock-screen ⏭ button alive: it is disabled the
+  /// moment the native queue has no next item, and rebuilding the whole window
+  /// at that point (`setAudioSources`) both reloads the playing source and
+  /// waits for network — that pause is the "must wait a while" the user sees.
+  /// `addAudioSources` only appends, so playback is untouched.
+  Future<void> _appendAhead() async {
+    if (!_hasSource || _appending || _rebuilding || isLoadingUrl) return;
+    if (_windowIndexes.isEmpty || playlist.isEmpty) return;
 
-    _rebuilding = true;
+    final livePos = _player.currentIndex ?? _windowCurrent;
+    if (livePos < 0 || livePos >= _windowIndexes.length) return;
+    final remaining = _windowIndexes.length - 1 - livePos;
+    if (remaining > _appendThreshold) return;
+
+    final lastQueued = _windowIndexes.last;
+    if (lastQueued >= playlist.length - 1) return;
+
+    _appending = true;
+    final token = _playToken;
     try {
-      final token = _playToken;
-      // Read the live position: the cached one can lag behind (or be reset to
-      // zero by a track change) and would restart the song from the beginning.
-      final resume = _player.position;
-      final ok = await _loadWindow(currentIndex, token, initialPosition: resume);
-      if (!ok || token != _playToken) return;
-      await _player.play();
+      final end = (lastQueued + _appendBlock).clamp(0, playlist.length - 1);
+      final pending = <int>[for (var i = lastQueued + 1; i <= end; i++) i];
+      // Resolve concurrently: the skip button stays disabled until the append
+      // lands, so this delay is directly felt by the user.
+      final urls = await Future.wait(
+        pending.map((i) => _resolveUrl(playlist[i], token)),
+      );
+      if (_disposed || token != _playToken) return;
+      final sources = <AudioSource>[];
+      final indexes = <int>[];
+      for (var k = 0; k < pending.length; k++) {
+        final url = urls[k];
+        if (url == null || url.isEmpty) continue;
+        final song = playlist[pending[k]];
+        sources.add(AudioSource.uri(Uri.parse(url), tag: _mediaItem(song)));
+        indexes.add(pending[k]);
+      }
+      if (sources.isEmpty) return;
+      await _player.addAudioSources(sources);
+      if (_disposed || token != _playToken) return;
+      _windowIndexes.addAll(indexes);
+    } catch (e) {
+      debugPrint('[player] queue append failed: $e');
     } finally {
-      _rebuilding = false;
+      _appending = false;
+    }
+  }
+
+  /// Warms [_urlCache] for the upcoming tracks so a later append (or a full
+  /// window rebuild after a jump) does not wait for the network.
+  Future<void> _prefetchAhead() async {
+    if (_prefetching || _disposed || currentIndex < 0) return;
+    _prefetching = true;
+    final token = _playToken;
+    const batchSize = 4;
+    try {
+      for (var offset = 1; offset <= _prefetchDepth; offset += batchSize) {
+        if (_disposed || token != _playToken) return;
+        final batch = <int>[
+          for (var i = currentIndex + offset;
+              i < currentIndex + offset + batchSize && i < playlist.length;
+              i++)
+            if ((_urlCache[playlist[i].uniqueKey] ?? '').isEmpty) i,
+        ];
+        if (batch.isEmpty) continue;
+        await Future.wait(batch.map((i) => _resolveUrl(playlist[i], token)));
+      }
+    } catch (_) {
+      // Prefetch is best-effort; playback resolves URLs on demand anyway.
+    } finally {
+      _prefetching = false;
     }
   }
 
@@ -655,7 +823,11 @@ class PlayerState extends ChangeNotifier {
     _rebuilding = true;
     try {
       final token = _playToken;
-      final resume = _player.position;
+      // Only carry the position over when the engine is still on this track:
+      // during a transition it reports the outgoing item's offset (or zero),
+      // which would make the track jump to a wrong spot.
+      final resume =
+          _liveSongIndex() == currentIndex ? _player.position : Duration.zero;
       final ok = await _loadWindow(currentIndex, token, initialPosition: resume);
       if (!ok || token != _playToken) return;
       await _player.play();
@@ -693,7 +865,7 @@ class PlayerState extends ChangeNotifier {
   Future<void> next() async {
     if (playlist.isEmpty) return;
     if (playMode == PlayMode.single) {
-      await playAt(currentIndex);
+      await playAt(currentIndex, restart: true);
       return;
     }
     if (playMode == PlayMode.random) {
@@ -718,7 +890,7 @@ class PlayerState extends ChangeNotifier {
   void autoNext() {
     if (playlist.isEmpty) return;
     if (playMode == PlayMode.single) {
-      playAt(currentIndex);
+      playAt(currentIndex, restart: true);
       return;
     }
     int idx;
@@ -746,7 +918,7 @@ class PlayerState extends ChangeNotifier {
     if (currentSong != null && _hasSource) {
       // Live position, so switching quality does not restart the track.
       _pendingSeek = _player.position;
-      await playAt(currentIndex);
+      await playAt(currentIndex, restart: true);
     }
   }
 
@@ -781,6 +953,47 @@ class PlayerState extends ChangeNotifier {
 
   // ---- Lyrics --------------------------------------------------------------
 
+  /// Lyrics the user picked manually (auto-match hit a cover / wrong version).
+  final Map<String, List<LyricLine>> _lyricOverrides = {};
+
+  static String _lyricOverrideKey(Song song) => 'lyric_override_${song.uniqueKey}';
+
+  /// Returns a saved manual choice, or null when the song uses auto-matching.
+  Future<List<LyricLine>?> _savedLyric(Song song) async {
+    final key = song.uniqueKey;
+    final cached = _lyricOverrides[key];
+    if (cached != null) return cached.isEmpty ? null : cached;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_lyricOverrideKey(song));
+      if (raw == null || raw.isEmpty) {
+        _lyricOverrides[key] = const [];
+        return null;
+      }
+      final lines = parseLrc(raw);
+      _lyricOverrides[key] = lines;
+      return lines.isEmpty ? null : lines;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Applies a manually chosen lyric and remembers it for this track.
+  Future<void> applyLyricChoice(Song song, String rawLrc) async {
+    final lines = parseLrc(rawLrc);
+    _lyricOverrides[song.uniqueKey] = lines;
+    if (song.uniqueKey == currentSong?.uniqueKey) {
+      lyrics = lines;
+      lyricsLoading = false;
+      _updateLyricIndex();
+      notifyListeners();
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_lyricOverrideKey(song), rawLrc);
+    } catch (_) {}
+  }
+
   Future<void> _fetchLyric(Song song, int token) async {
     final lyricToken = ++_lyricToken;
     lyricsLoading = true;
@@ -788,6 +1001,13 @@ class PlayerState extends ChangeNotifier {
     currentLyricIndex = -1;
     notifyListeners();
     try {
+      // A manual pick wins over auto-matching.
+      final saved = await _savedLyric(song);
+      if (lyricToken != _lyricToken || token != _playToken) return;
+      if (saved != null && saved.isNotEmpty) {
+        lyrics = saved;
+        return;
+      }
       final lines = await api.fetchLyricLines(
         song.platform,
         song.id,

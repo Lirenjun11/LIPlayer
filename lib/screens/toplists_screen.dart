@@ -23,10 +23,16 @@ class ToplistsScreen extends StatefulWidget {
   final ApiService api;
   final String platform;
 
+  /// Toplists the caller already holds (e.g. the discover feed). Used as the
+  /// first frame so the page never flashes a spinner; a manual refresh still
+  /// re-fetches everything.
+  final List<ToplistGroup> initialGroups;
+
   const ToplistsScreen({
     super.key,
     required this.api,
     required this.platform,
+    this.initialGroups = const [],
   });
 
   @override
@@ -41,8 +47,20 @@ class _ToplistsScreenState extends State<ToplistsScreen> {
   @override
   void initState() {
     super.initState();
-    _load();
+    _groups = _seed(widget.initialGroups);
+    _loading = _groups.isEmpty;
+    if (_groups.isEmpty) {
+      _load();
+    }
   }
+
+  static List<_ToplistSection> _seed(List<ToplistGroup> groups) => groups
+      .where((group) => group.items.isNotEmpty)
+      .map((group) => _ToplistSection(
+            title: group.title,
+            items: List<MusicCollection>.of(group.items),
+          ))
+      .toList();
 
   Future<void> _load() async {
     setState(() {

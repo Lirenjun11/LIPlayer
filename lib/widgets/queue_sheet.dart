@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../state/player_state.dart';
 import '../theme.dart';
+import 'app_toast.dart';
 import 'song_tile.dart';
 
 /// Bottom sheet listing the current play queue.
@@ -89,7 +90,17 @@ class _QueueSheetState extends State<_QueueSheet> {
                             TextStyle(fontSize: 12, color: AppColors.text2)),
                     const SizedBox(width: 12),
                     GestureDetector(
-                      onTap: player.clearPlaylist,
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () async {
+                        if (player.playlist.isEmpty) return;
+                        // Clearing also closes the sheet: an empty queue has
+                        // nothing to show, and when this sheet was opened from
+                        // the lyrics page the page itself leaves right after.
+                        await context.read<PlayerState>().clearPlaylist();
+                        if (!mounted) return;
+                        AppToast.show(context, '已清空播放列表');
+                        Navigator.of(context).pop();
+                      },
                       child: Container(
                         padding: const EdgeInsets.symmetric(
                             horizontal: 11, vertical: 5),

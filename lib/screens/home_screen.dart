@@ -410,6 +410,25 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
+  /// Opens the full toplist browser. The groups already fetched for the
+  /// discover feed are handed over so the page paints immediately instead of
+  /// showing a spinner for data we are looking at right now.
+  void _openToplists() {
+    if (_currentPlatform.isEmpty) {
+      _toast('请先选择音乐源');
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => ToplistsScreen(
+          api: _api,
+          platform: _currentPlatform,
+          initialGroups: _toplistGroups,
+        ),
+      ),
+    );
+  }
+
   Future<void> _openCollection(
       MusicCollection item, String endpoint, String label) async {
     _toast('加载$label...');
@@ -700,7 +719,11 @@ class _HomeScreenState extends State<HomeScreen> {
         if (banners.isNotEmpty)
           SliverToBoxAdapter(child: _bannerSection(banners)),
         SliverToBoxAdapter(
-          child: _sectionHeader('排行榜', trailing: '实时更新'),
+          child: _sectionHeader(
+            '排行榜',
+            trailing: '全部榜单',
+            onTap: _openToplists,
+          ),
         ),
         if (_loadingToplists && _toplistGroups.isEmpty)
           SliverToBoxAdapter(child: _loadingTip('排行榜加载中...'))
@@ -963,10 +986,33 @@ class _HomeScreenState extends State<HomeScreen> {
           const Spacer(),
           if (trailing != null)
             GestureDetector(
+              behavior: HitTestBehavior.opaque,
               onTap: onTap,
-              child: Text(
-                trailing,
-                style: TextStyle(fontSize: 11, color: AppColors.text2),
+              child: Padding(
+                // Give the link a comfortable tap target without shifting the
+                // baseline of the section title.
+                padding: EdgeInsets.symmetric(
+                  vertical: onTap == null ? 0 : 6,
+                  horizontal: onTap == null ? 0 : 2,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      trailing,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: AppColors.text2,
+                      ),
+                    ),
+                    if (onTap != null)
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 15,
+                        color: AppColors.text3,
+                      ),
+                  ],
+                ),
               ),
             ),
           if (action != null) ...[

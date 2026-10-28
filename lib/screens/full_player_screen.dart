@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../models/audio_quality.dart';
+import '../models/lyric_candidate.dart';
+import '../services/api_service.dart';
 import '../state/library_state.dart';
 import '../state/player_state.dart';
 import '../state/app_settings.dart';
@@ -55,6 +57,9 @@ class _FullPlayerScreenState extends State<FullPlayerScreen>
   int _lastLyricIndex = -1;
   String? _lastSongKey;
   double? _dragValue;
+
+  /// Set while this page is on its way out because the queue got emptied.
+  bool _leaving = false;
 
   @override
   void initState() {
@@ -118,6 +123,66 @@ class _FullPlayerScreenState extends State<FullPlayerScreen>
     );
   }
 
+  /// Leaves this page once the queue is empty.
+  ///
+  /// A modal can be on top (the queue sheet is where "clear" is tapped), and
+  /// popping then would only dismiss that sheet, leaving the blank player
+  /// behind. So wait for the sheet to finish closing before popping.
+  Future<void> _leaveIfEmpty() async {
+    if (_leaving) return;
+    _leaving = true;
+    for (var attempt = 0; attempt < 20; attempt++) {
+      if (!mounted) return;
+      final route = ModalRoute.of(context);
+      if (route == null || route.isCurrent) break;
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    if (!mounted) return;
+    // A track may have been queued again while the sheet was closing; then
+    // there is something to show and the page must stay.
+    if (context.read<PlayerState>().currentSong != null) {
+      _leaving = false;
+      return;
+    }
+    final navigator = Navigator.of(context);
+    if (navigator.canPop()) {
+      navigator.pop();
+    } else {
+      _leaving = false;
+    }
+  }
+
+  /// Shown for the frame(s) before [_leaveIfEmpty] completes, and as a last
+  /// resort if this route cannot be popped at all.
+  Widget _emptyState(BuildContext context) {
+    return Scaffold(
+      backgroundColor: AppColors.bg,
+      body: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.queue_music_rounded, size: 44, color: AppColors.text3),
+            const SizedBox(height: 14),
+            Text(
+              '播放列表已清空',
+              style: TextStyle(fontSize: 14, color: AppColors.text2),
+            ),
+            const SizedBox(height: 16),
+            TextButton.icon(
+              onPressed: () => Navigator.of(context).maybePop(),
+              icon: Icon(Icons.arrow_back_rounded,
+                  size: 16, color: AppColors.accent),
+              label: Text(
+                '返回',
+                style: TextStyle(fontSize: 13, color: AppColors.accent),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     // Rebuild when the palette (light/dark) changes.
@@ -126,7 +191,13 @@ class _FullPlayerScreenState extends State<FullPlayerScreen>
     final song = player.currentSong;
 
     if (song == null) {
-      return const Scaffold(body: SizedBox.shrink());
+      // The queue was cleared (typically from the queue sheet opened from this
+      // page). An empty player has no cover, no controls and no way back, so
+      // leave instead of painting a blank page that swallows every tap.
+      if (!_leaving) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => _leaveIfEmpty());
+      }
+      return _emptyState(context);
     }
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -474,11 +545,36 @@ class _FullPlayerScreenState extends State<FullPlayerScreen>
     }
     if (player.lyrics.isEmpty) {
       return Center(
-        child: Text('暂无歌词',
-            style: TextStyle(fontSize: 12, color: AppColors.text2)),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _showLyricCandidates(player),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text('暂无歌词',
+                  style: TextStyle(fontSize: 12, color: AppColors.text2)),
+              const SizedBox(height: 8),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                decoration: BoxDecoration(
+                  color: AppColors.accent.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Text(
+                  '查找歌词',
+                  style: TextStyle(fontSize: 11, color: AppColors.accent),
+                ),
+              ),
+            ],
+          ),
+        ),
       );
     }
-    return ShaderMask(
+    return GestureDetector(
+      // Long press to pick another version when the match is wrong.
+      onLongPress: () => _showLyricCandidates(player),
+      child: ShaderMask(
       shaderCallback: (rect) => const LinearGradient(
         begin: Alignment.topCenter,
         end: Alignment.bottomCenter,
@@ -520,6 +616,167 @@ class _FullPlayerScreenState extends State<FullPlayerScreen>
             );
           },
         ),
+      ),
+      ),
+    );
+  }
+
+  /// Shows every lyric the backend can find so the user can pick the right
+  /// version (auto-matching may land on a cover or live take).
+  Future<void> _showLyricCandidates(PlayerState player) async {
+    final song = player.currentSong;
+    if (song == null) return;
+    final api = context.read<ApiService>();
+
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: AppColors.bgCard,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (sheetContext) {
+        return SizedBox(
+          height: MediaQuery.of(sheetContext).size.height * 0.6,
+          child: Column(
+            children: [
+              Container(
+                width: 36,
+                height: 4,
+                margin: const EdgeInsets.symmetric(vertical: 12),
+                decoration: BoxDecoration(
+                  color: AppColors.text3,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  '选择歌词版本',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.text,
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+                child: Text(
+                  song.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11, color: AppColors.text2),
+                ),
+              ),
+              Expanded(
+                child: FutureBuilder<List<LyricCandidate>>(
+                  future: api.fetchLyricCandidates(
+                    song.platform,
+                    song.id,
+                    source: song.source,
+                    title: song.title,
+                    artist: song.artist,
+                    album: song.album,
+                    durationSeconds: song.durationValue.inSeconds,
+                  ),
+                  builder: (context, snapshot) {
+                    if (snapshot.connectionState != ConnectionState.done) {
+                      return Center(
+                        child: SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(
+                              strokeWidth: 2, color: AppColors.accent),
+                        ),
+                      );
+                    }
+                    final candidates = snapshot.data ?? const [];
+                    if (candidates.isEmpty) {
+                      return Center(
+                        child: Text('没有找到其他歌词',
+                            style: TextStyle(
+                                fontSize: 12, color: AppColors.text2)),
+                      );
+                    }
+                    return ListView.builder(
+                      padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
+                      itemCount: candidates.length,
+                      itemBuilder: (context, index) {
+                        final c = candidates[index];
+                        return InkWell(
+                          borderRadius: BorderRadius.circular(12),
+                          onTap: () async {
+                            Navigator.of(sheetContext).pop();
+                            await player.applyLyricChoice(song, c.rawText);
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 10),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Text(
+                                      c.label,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                        color: AppColors.text,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    if (c.derived)
+                                      _tag('衍生版', const Color(0xFFFF7A93))
+                                    else
+                                      _tag('原版', const Color(0xFF5FE0A8)),
+                                    const SizedBox(width: 6),
+                                    if (c.durationOk)
+                                      _tag('时长吻合', AppColors.text2)
+                                    else
+                                      _tag('时长不符', const Color(0xFFFFB35C)),
+                                    if (c.hasVerbatim) ...[
+                                      const SizedBox(width: 6),
+                                      _tag('逐字', AppColors.accent),
+                                    ],
+                                  ],
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  c.preview,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                      fontSize: 11,
+                                      height: 1.35,
+                                      color: AppColors.text2),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _tag(String text, Color color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(fontSize: 9, color: color),
       ),
     );
   }

@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/audio_quality.dart';
+import '../models/lyric_candidate.dart';
 import '../models/lyric_line.dart';
 import '../models/music_collection.dart';
 import '../models/music_platform.dart';
@@ -213,11 +214,20 @@ class ApiService {
         .toList();
   }
 
+  /// Recommended sheets ("热门歌单") for [platform].
+  ///
+  /// No `tag` is sent on purpose. The endpoint expands a tag into
+  /// `{id: tag, title: tag}`, and every plugin compares that `id` against its
+  /// own tag ids (`hot` / numeric category ids). Sending the display title
+  /// `热门` matched nothing: 裤佬音乐网 returned `{isEnd: true, data: []}` and
+  /// the 酷我 family threw (`digest43Result.reduce is not a function`), which
+  /// the UI showed as "当前平台暂无推荐歌单". With an empty tag each plugin
+  /// falls back to its own default hot list — verified against 裤佬音乐网
+  /// (30 sheets) and 酷我 (20 sheets).
   Future<Paged<MusicCollection>> fetchSheets(
       String platform, int page) async {
     final data = await _get('api/external/sheets', {
       'platform': platform,
-      'tag': '热门',
       'page': page,
     });
     final items = _asList(data, ['data', 'musicList'])
@@ -401,6 +411,39 @@ class ApiService {
       }
     }
     return const [];
+  }
+
+  /// Lists every lyric the backend can find for a track so the user can pick
+  /// the right version (the automatic match may pick a cover / live take).
+  ///
+  /// `source` is mandatory here: without it the backend request times out.
+  Future<List<LyricCandidate>> fetchLyricCandidates(
+    String platform,
+    String id, {
+    String source = '',
+    String title = '',
+    String artist = '',
+    String album = '',
+    int durationSeconds = 0,
+  }) async {
+    final data = await _get('api/external/lyric-candidates', {
+      'platform': platform,
+      'id': id,
+      if (source.isNotEmpty) 'source': source,
+      if (title.isNotEmpty) 'title': title,
+      if (artist.isNotEmpty) 'artist': artist,
+      if (album.isNotEmpty) 'album': album,
+      if (durationSeconds > 0) 'duration': '$durationSeconds',
+    });
+
+    final raw = (data is Map && data['candidates'] is List)
+        ? data['candidates'] as List
+        : const [];
+    return raw
+        .whereType<Map<String, dynamic>>()
+        .map((e) => LyricCandidate.fromJson(e))
+        .where((c) => c.lines.isNotEmpty)
+        .toList();
   }
 
   /// Drops bracketed suffixes such as "(Live)" / "（《…》主题曲）".
