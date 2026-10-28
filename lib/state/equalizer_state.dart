@@ -20,17 +20,21 @@ class EqualizerPreset {
   final String label;
   final List<double> gains;
 
-  const EqualizerPreset(this.id, this.label, this.gains);
+  /// Matching preamp cut. Boosting bands adds level, so each preset trims the
+  /// input by roughly its own peak to leave headroom instead of clipping.
+  final double preamp;
+
+  const EqualizerPreset(this.id, this.label, this.gains, [this.preamp = 0]);
 }
 
 /// Ten-band presets. Values are dB boost/cut per band, low to high.
 const List<EqualizerPreset> kEqPresets = [
   EqualizerPreset('flat', '平直', [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-  EqualizerPreset('pop', '流行', [-1, 0, 2, 4, 4, 2, 0, -1, -1, -1]),
-  EqualizerPreset('rock', '摇滚', [5, 4, 2, 0, -1, -1, 1, 3, 4, 5]),
-  EqualizerPreset('vocal', '人声', [-3, -2, 0, 2, 4, 5, 4, 2, 0, -2]),
-  EqualizerPreset('bass', '低音增强', [7, 6, 5, 3, 1, 0, 0, 0, 0, 0]),
-  EqualizerPreset('treble', '高音增强', [0, 0, 0, 0, 1, 2, 4, 5, 6, 7]),
+  EqualizerPreset('pop', '流行', [-1, 0, 2, 4, 4, 2, 0, -1, -1, -1], -2),
+  EqualizerPreset('rock', '摇滚', [5, 4, 2, 0, -1, -1, 1, 3, 4, 5], -3),
+  EqualizerPreset('vocal', '人声', [-3, -2, 0, 2, 4, 5, 4, 2, 0, -2], -4),
+  EqualizerPreset('bass', '低音增强', [7, 6, 5, 3, 1, 0, 0, 0, 0, 0], -5),
+  EqualizerPreset('treble', '高音增强', [0, 0, 0, 0, 1, 2, 4, 5, 6, 7], -4),
   EqualizerPreset('night', '夜间', [-6, -5, -3, -1, 1, 2, 2, 1, -1, -3]),
 ];
 
@@ -122,6 +126,7 @@ class EqualizerState extends ChangeNotifier {
         orElse: () => kEqPresets.first);
     presetId = target.id;
     gains = List<double>.from(target.gains);
+    preamp = target.preamp;
     notifyListeners();
     _scheduleSave();
     await _push();
