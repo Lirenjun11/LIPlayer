@@ -13,9 +13,12 @@ String formatRawDuration(int raw) {
   return formatDuration(Duration(seconds: seconds));
 }
 
-/// Formats a play count with a Chinese 万 suffix.
+/// Formats a play count with a Chinese 万/亿 suffix.
 String formatCount(int count) {
   if (count <= 0) return '0';
+  if (count >= 100000000) {
+    return '${(count / 100000000).toStringAsFixed(1)}亿';
+  }
   if (count >= 10000) return '${(count / 10000).toStringAsFixed(1)}万';
   return '$count';
 }

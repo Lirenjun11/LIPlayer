@@ -14,10 +14,11 @@ import '../state/library_state.dart';
 import '../state/player_state.dart';
 import '../state/app_settings.dart';
 import '../theme.dart';
-import '../utils/format.dart';
 import '../widgets/app_toast.dart';
 import '../widgets/cover_image.dart';
+import '../widgets/discover_cards.dart';
 import '../widgets/platform_picker.dart';
+import '../widgets/pressable.dart';
 import '../widgets/song_actions.dart';
 import '../widgets/queue_sheet.dart';
 import '../widgets/song_tile.dart';
@@ -29,6 +30,7 @@ import 'manage_playlists_screen.dart';
 import 'playlist_detail_screen.dart';
 import 'recent_plays_screen.dart';
 import 'settings_screen.dart';
+import 'sheets_screen.dart';
 import 'toplists_screen.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -41,11 +43,8 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   final _searchController = TextEditingController();
   final _searchFocus = FocusNode();
-  final _bannerController = PageController(viewportFraction: 0.9);
-  final _discoverController = ScrollController();
   final _searchListController = ScrollController();
   Timer? _searchDebounce;
-  Timer? _bannerTimer;
 
   static const String _platformKey = 'music_player_platform';
   static const String _platformsCacheKey = 'music_platforms_cache';
@@ -55,8 +54,10 @@ class _HomeScreenState extends State<HomeScreen> {
   int _tab = 0;
   int _mineSection = 0;
   int _recommendLimit = DailyRecommendScreen.defaultLimit;
-  int _bannerIndex = 0;
   bool _searchOpen = false;
+
+  /// True while the hero card's inline play button is fetching the toplist.
+  bool _heroLoading = false;
 
   List<MusicPlatform> _platforms = [];
   String _currentPlatform = '';
@@ -66,8 +67,6 @@ class _HomeScreenState extends State<HomeScreen> {
 
   List<MusicCollection> _sheets = [];
   bool _loadingSheets = false;
-  bool _sheetsEnd = false;
-  int _sheetsPage = 1;
 
   List<Song> _searchResults = [];
   bool _searching = false;
@@ -93,23 +92,11 @@ class _HomeScreenState extends State<HomeScreen> {
         _currentPlatform = platform;
         _toplistGroups = [];
         _sheets = [];
-        _sheetsPage = 0;
-        _sheetsEnd = false;
       });
       SharedPreferences.getInstance()
           .then((prefs) => prefs.setString(_platformKey, platform));
       _loadDiscovery();
     };
-    _bannerTimer = Timer.periodic(const Duration(seconds: 6), (_) {
-      final items = _bannerItems;
-      if (!mounted || !_bannerController.hasClients || items.length < 2) return;
-      _bannerController.animateToPage(
-        (_bannerIndex + 1) % items.length,
-        duration: const Duration(milliseconds: 520),
-        curve: Curves.easeOutCubic,
-      );
-    });
-    _discoverController.addListener(_onDiscoverScroll);
     _searchListController.addListener(_onSearchScroll);
     _refreshRecommendLimit();
     WidgetsBinding.instance.addPostFrameCallback((_) async {
@@ -166,6 +153,8 @@ class _HomeScreenState extends State<HomeScreen> {
       final sheets = (map['sheets'] as List? ?? const [])
           .whereType<Map<String, dynamic>>()
           .map((e) => MusicCollection.fromJson(e, platform: _currentPlatform))
+          // Older caches hold up to 30 entries; the feed now previews a few.
+          .take(DiscoverStyle.sheetPreview)
           .toList();
       if (!mounted) return;
       if (groups.isNotEmpty || sheets.isNotEmpty) {
@@ -190,7 +179,10 @@ class _HomeScreenState extends State<HomeScreen> {
                     'items': g.items.map((c) => c.toJson()).toList(),
                   })
               .toList(),
-          'sheets': _sheets.take(30).map((c) => c.toJson()).toList(),
+          'sheets': _sheets
+              .take(DiscoverStyle.sheetPreview)
+              .map((c) => c.toJson())
+              .toList(),
           'ts': DateTime.now().millisecondsSinceEpoch,
         }),
       );
@@ -226,44 +218,14 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
-  /// Infinite scroll: fetch the next page shortly before reaching the bottom.
-  void _onDiscoverScroll() {
-    if (!_discoverController.hasClients) return;
-    final position = _discoverController.position;
-    if (position.pixels >= position.maxScrollExtent - 320) {
-      _loadMoreSheets();
-    }
-  }
-
-  void _loadMoreSheets() {
-    if (_loadingSheets || _sheetsEnd || _sheets.isEmpty) return;
-    _loadSheets(more: true);
-  }
-
-  /// The first page may not fill the viewport, in which case no scroll happens
-  /// and the next page would never load.
-  void _ensureScrollable() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_discoverController.hasClients) return;
-      if (_discoverController.position.maxScrollExtent <= 0) {
-        _loadMoreSheets();
-      }
-    });
-  }
-
   @override
   void dispose() {
     _searchDebounce?.cancel();
-    _bannerTimer?.cancel();
-    _discoverController
-      ..removeListener(_onDiscoverScroll)
-      ..dispose();
     _searchListController
       ..removeListener(_onSearchScroll)
       ..dispose();
     _searchController.dispose();
     _searchFocus.dispose();
-    _bannerController.dispose();
     _player.onError = null;
     _player.onPlatformChanged = null;
     super.dispose();
@@ -331,7 +293,6 @@ class _HomeScreenState extends State<HomeScreen> {
       if (!mounted) return;
       setState(() {
         _toplistGroups = groups;
-        _bannerIndex = 0;
       });
     } catch (_) {
       if (mounted) setState(() => _toplistGroups = []);
@@ -340,31 +301,20 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Future<void> _loadSheets({bool more = false}) async {
+  /// The feed previews the first few playlists only — the rest live on the
+  /// dedicated 歌单广场 page — so one page is all that is ever requested here.
+  Future<void> _loadSheets() async {
     if (_currentPlatform.isEmpty) return;
-    final page = more ? _sheetsPage + 1 : 1;
-    setState(() {
-      _loadingSheets = true;
-      if (!more && _sheets.isEmpty) _sheets = [];
-    });
+    setState(() => _loadingSheets = true);
     try {
-      final result = await _api.fetchSheets(_currentPlatform, page);
+      final result = await _api.fetchSheets(_currentPlatform, 1);
       if (!mounted) return;
-      // Drop duplicates so repeated pages cannot grow the list forever.
-      final known = _sheets.map((s) => '${s.platform}_${s.id}').toSet();
-      final fresh = result.items
-          .where((s) => known.add('${s.platform}_${s.id}'))
-          .toList();
       setState(() {
-        _sheetsPage = page;
-        // An empty page means there is nothing left to fetch; stop the loop.
-        _sheetsEnd = result.isEnd || (more && fresh.isEmpty);
-        _sheets = more ? [..._sheets, ...fresh] : result.items;
+        _sheets = result.items.take(DiscoverStyle.sheetPreview).toList();
       });
-      _ensureScrollable();
     } catch (_) {
-      if (!mounted) return;
-      if (!more) setState(() => _sheets = []);
+      // Keep whatever the cache restored; the section falls back to its empty
+      // state only when there is genuinely nothing to show.
     } finally {
       if (mounted) setState(() => _loadingSheets = false);
     }
@@ -429,6 +379,24 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  /// Opens the full playlist browser, seeded with the preview already on the
+  /// feed so the grid is populated on the first frame.
+  void _openSheets() {
+    if (_currentPlatform.isEmpty) {
+      _toast('请先选择音乐源');
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => SheetsScreen(
+          api: _api,
+          platform: _currentPlatform,
+          initialItems: _sheets,
+        ),
+      ),
+    );
+  }
+
   Future<void> _openCollection(
       MusicCollection item, String endpoint, String label) async {
     _toast('加载$label...');
@@ -461,6 +429,52 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  /// Fetches a collection and starts playing it without leaving the feed.
+  /// Used by the hero card's inline play button.
+  Future<void> _playCollection(
+      MusicCollection item, String endpoint, String label) async {
+    if (_heroLoading) return;
+    setState(() => _heroLoading = true);
+    try {
+      final platform = item.platform.isEmpty ? _currentPlatform : item.platform;
+      final songs = await _api.fetchCollectionDetail(
+        endpoint,
+        platform,
+        item.id,
+        src: item.src,
+      );
+      if (!mounted) return;
+      if (songs.isEmpty) {
+        _toast('$label暂无歌曲');
+        return;
+      }
+      _player.appendAllAndPlay(songs);
+      _toast('正在播放「${item.title}」');
+    } catch (_) {
+      _toast('$label播放失败');
+    } finally {
+      if (mounted) setState(() => _heroLoading = false);
+    }
+  }
+
+  Future<void> _openDailyRecommend() async {
+    if (_currentPlatform.isEmpty) {
+      _toast('请先选择音乐源');
+      return;
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => DailyRecommendScreen(
+          api: _api,
+          platform: _currentPlatform,
+          recentPlays: context.read<PlayerState>().recentPlays,
+          initialLimit: _recommendLimit,
+        ),
+      ),
+    );
+    _refreshRecommendLimit();
+  }
+
   /// Plays a single track right after the current one, keeping the queue.
   void _playFromSearch(Song song) {
     context.read<PlayerState>().playNextAndPlay(song);
@@ -483,12 +497,9 @@ class _HomeScreenState extends State<HomeScreen> {
       _currentPlatform = platform.platform;
       _searchResults = [];
       _searchEnd = false;
-      _bannerIndex = 0;
       // Switching source must not show the previous platform's content.
       _toplistGroups = [];
       _sheets = [];
-      _sheetsPage = 0;
-      _sheetsEnd = false;
     });
     SharedPreferences.getInstance()
         .then((prefs) => prefs.setString(_platformKey, platform.platform));
@@ -522,15 +533,14 @@ class _HomeScreenState extends State<HomeScreen> {
 
   // ---- Derived data --------------------------------------------------------
 
-  List<MusicCollection> get _bannerItems {
-    final items = <MusicCollection>[];
+  /// Single card at the top of the feed: the headline toplist plus its group
+  /// name, which the hero shows as a corner pill. The old carousel rotated five
+  /// covers and then repeated the same five lists immediately below it.
+  (MusicCollection, String)? get _heroItem {
     for (final group in _toplistGroups) {
-      for (final item in group.items) {
-        if (items.length >= 5) return items;
-        items.add(item);
-      }
+      if (group.items.isNotEmpty) return (group.items.first, group.title);
     }
-    return items;
+    return null;
   }
 
   // ---- Shell ---------------------------------------------------------------
@@ -710,110 +720,213 @@ class _HomeScreenState extends State<HomeScreen> {
   // ---- Discover ------------------------------------------------------------
 
   Widget _discoverTab() {
-    final banners = _bannerItems;
+    final hero = _heroItem;
+    // Flattened to the three headline lists, as the redesign shows: the group
+    // name rides along as the third caption line instead of a section header.
+    final entries = <ToplistEntry>[
+      for (final group in _toplistGroups)
+        for (final item in group.items) ToplistEntry(item, group.title),
+    ].take(3).toList(growable: false);
+    final featured = _sheets.isEmpty ? null : _sheets.first;
+    final rest = _sheets.length > 1
+        ? _sheets.sublist(1)
+        : const <MusicCollection>[];
     return CustomScrollView(
-      controller: _discoverController,
       slivers: [
         SliverToBoxAdapter(child: _discoverHeader()),
         SliverToBoxAdapter(child: _searchEntry()),
-        if (banners.isNotEmpty)
-          SliverToBoxAdapter(child: _bannerSection(banners)),
+        SliverToBoxAdapter(child: _quickEntries()),
+        if (hero != null)
+          SliverToBoxAdapter(
+            child: HeroCard(
+              item: hero.$1,
+              badge: hero.$2,
+              loading: _heroLoading,
+              onTap: () => _openCollection(
+                  hero.$1, 'api/external/toplist-detail', '排行榜'),
+              onPlay: () => _playCollection(
+                  hero.$1, 'api/external/toplist-detail', '排行榜'),
+            ),
+          ),
         SliverToBoxAdapter(
           child: _sectionHeader(
             '排行榜',
             trailing: '全部榜单',
             onTap: _openToplists,
+            dense: true,
           ),
         ),
         if (_loadingToplists && _toplistGroups.isEmpty)
-          SliverToBoxAdapter(child: _loadingTip('排行榜加载中...'))
-        else if (_toplistGroups.isEmpty)
+          const SliverToBoxAdapter(child: ToplistSkeleton())
+        else if (entries.isEmpty)
           SliverToBoxAdapter(
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 20),
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
               child: const _Tip('当前平台暂无排行榜'),
             ),
           )
         else
-          for (final group in _toplistGroups.take(3))
-            SliverToBoxAdapter(child: _toplistRow(group)),
+          SliverToBoxAdapter(
+            child: ToplistList(entries: entries, onTap: _openToplists),
+          ),
         SliverToBoxAdapter(
-          child: _sectionHeader('推荐歌单', trailing: '大家都在听'),
+          child: _sectionHeader(
+            '推荐歌单',
+            trailing: '全部歌单',
+            onTap: _openSheets,
+            dense: true,
+          ),
         ),
         if (_loadingSheets && _sheets.isEmpty)
-          SliverToBoxAdapter(child: _loadingTip('歌单加载中...'))
-        else if (_sheets.isEmpty)
+          const SliverToBoxAdapter(child: SheetSkeleton())
+        else if (featured == null)
           SliverToBoxAdapter(
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 20),
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
               child: const _Tip('当前平台暂无推荐歌单'),
             ),
           )
-        else
-          SliverPadding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            sliver: SliverGrid(
-              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                maxCrossAxisExtent: 170,
-                mainAxisSpacing: 16,
-                crossAxisSpacing: 12,
-                childAspectRatio: 0.72,
-              ),
-              delegate: SliverChildBuilderDelegate(
-                (context, index) {
-                  final sheet = _sheets[index];
-                  return _SheetTile(
-                    sheet: sheet,
-                    onTap: () => _openCollection(
-                        sheet, 'api/external/sheet-detail', '歌单'),
-                  );
-                },
-                childCount: _sheets.length,
-              ),
-            ),
-          ),
-        if (_sheets.isNotEmpty)
+        else ...[
           SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 18, 16, 2),
-              child: Center(
-                child: _loadingSheets
-                    ? Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          SizedBox(
-                            width: 13,
-                            height: 13,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 1.8,
-                              color: AppColors.accent,
-                            ),
-                          ),
-                          SizedBox(width: 8),
-                          Text(
-                            '正在加载更多',
-                            style:
-                                TextStyle(fontSize: 11, color: AppColors.text2),
-                          ),
-                        ],
-                      )
-                    : Text(
-                        _sheetsEnd ? '已经到底啦' : '上滑加载更多',
-                        style: TextStyle(fontSize: 11, color: AppColors.text3),
-                      ),
-              ),
+            child: FeaturedSheetCard(
+              sheet: featured,
+              onTap: () =>
+                  _openCollection(featured, 'api/external/sheet-detail', '歌单'),
             ),
           ),
+          if (rest.isNotEmpty)
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 0),
+              sliver: SheetGridSliver(
+                items: rest,
+                onTap: (sheet) => _openCollection(
+                    sheet, 'api/external/sheet-detail', '歌单'),
+              ),
+            ),
+        ],
         // Extra room so content does not crowd the floating player button.
         const SliverToBoxAdapter(child: SizedBox(height: 44)),
       ],
     );
   }
 
+  /// Four personalised entries directly under the search field, exactly as the
+  /// redesign lays them out: 40px circles on a 4-way split row.
+  Widget _quickEntries() {
+    final entries = <(IconData, String, VoidCallback)>[
+      (Icons.card_giftcard, '每日推荐', _openDailyRecommend),
+      (Icons.graphic_eq, '私人电台', _startRadio),
+      (Icons.favorite_rounded, '猜你喜欢', _openGuessYouLike),
+      (Icons.queue_music_rounded, '歌单广场', _openSheets),
+    ];
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 14, 12, 0),
+      child: Row(
+        children: [
+          for (final (icon, label, onTap) in entries)
+            Expanded(
+              child: Pressable(
+                onTap: onTap,
+                scale: 0.94,
+                child: Column(
+                  children: [
+                    Container(
+                      width: 40,
+                      height: 40,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: AppColors.bgCard2,
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(icon, size: 15, color: AppColors.accent),
+                    ),
+                    const SizedBox(height: 5),
+                    Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: AppColors.text2,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Songs the app already knows this listener likes: favourites first, then
+  /// recent plays, de-duplicated and shuffled.
+  List<Song> _tastePool() {
+    final seen = <String>{};
+    final pool = <Song>[];
+    for (final song in [
+      ...context.read<LibraryState>().favorites,
+      ..._player.recentPlays,
+    ]) {
+      if (seen.add(song.uniqueKey)) pool.add(song);
+    }
+    pool.shuffle();
+    return pool;
+  }
+
+  void _startRadio() {
+    final pool = _tastePool();
+    if (pool.length < 3) {
+      _toast('多听几首、多点收藏，电台才会懂你');
+      return;
+    }
+    final queue = pool.take(40).toList();
+    _player.appendAllAndPlay(queue);
+    _toast('私人电台已开启 · ${queue.length} 首');
+  }
+
+  void _openGuessYouLike() {
+    final pool = _tastePool();
+    if (pool.isEmpty) {
+      _toast('先收藏几首歌，再来看猜你喜欢');
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => CollectionScreen(
+          title: '猜你喜欢',
+          label: '猜你喜欢',
+          platform: _currentPlatform,
+          songs: pool.take(30).toList(),
+        ),
+      ),
+    );
+  }
+
+  /// "周三 · 晚上好" — the greeting the redesign specified in place of the
+  /// fixed tagline, so the header carries a little live context.
+  String _greeting() {
+    final now = DateTime.now();
+    const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+    final hour = now.hour;
+    final String part;
+    if (hour < 6) {
+      part = '凌晨好';
+    } else if (hour < 12) {
+      part = '早上好';
+    } else if (hour < 14) {
+      part = '中午好';
+    } else if (hour < 18) {
+      part = '下午好';
+    } else {
+      part = '晚上好';
+    }
+    return '${weekdays[now.weekday - 1]} · $part';
+  }
+
   Widget _discoverHeader() {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 16, 16, 10),
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Expanded(
             child: Column(
@@ -822,28 +935,35 @@ class _HomeScreenState extends State<HomeScreen> {
                 Text(
                   '发现',
                   style: TextStyle(
-                    fontSize: 26,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 0.5,
+                    fontSize: 19,
+                    height: 1.2,
+                    fontWeight: FontWeight.w500,
+                    letterSpacing: 0.4,
                     color: AppColors.text,
                   ),
                 ),
-                SizedBox(height: 2),
+                const SizedBox(height: 4),
                 Text(
-                  '今天想听点什么？',
-                  style: TextStyle(fontSize: 12, color: AppColors.text2),
+                  _greeting(),
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: AppColors.text2,
+                  ),
                 ),
               ],
             ),
           ),
-          _platformChip(),
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: _platformChip(),
+          ),
         ],
       ),
     );
   }
 
   Widget _platformChip() {
-    return GestureDetector(
+    return Pressable(
       onTap: _platforms.isEmpty
           ? null
           : () => showPlatformPicker(
@@ -852,17 +972,26 @@ class _HomeScreenState extends State<HomeScreen> {
                 current: _currentPlatform,
                 onSelect: _selectPlatform,
               ),
+      scale: 0.96,
       child: Container(
-        padding: const EdgeInsets.fromLTRB(12, 7, 8, 7),
+        constraints: const BoxConstraints(minHeight: 26),
+        padding: const EdgeInsets.fromLTRB(9, 5, 7, 5),
         decoration: BoxDecoration(
           color: AppColors.bgCard,
-          borderRadius: BorderRadius.circular(20),
+          borderRadius: BorderRadius.circular(999),
           border: Border.all(color: AppColors.border),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.graphic_eq, size: 14, color: AppColors.accent),
+            Container(
+              width: 5,
+              height: 5,
+              decoration: BoxDecoration(
+                color: AppColors.accent,
+                shape: BoxShape.circle,
+              ),
+            ),
             const SizedBox(width: 5),
             ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 88),
@@ -871,13 +1000,13 @@ class _HomeScreenState extends State<HomeScreen> {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
+                  fontSize: 11,
                   color: AppColors.text,
                 ),
               ),
             ),
-            Icon(Icons.keyboard_arrow_down, size: 16, color: AppColors.text2),
+            Icon(Icons.keyboard_arrow_down,
+                size: 13, color: AppColors.text2),
           ],
         ),
       ),
@@ -886,27 +1015,31 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _searchEntry() {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 4, 20, 14),
-      child: GestureDetector(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+      child: Pressable(
         onTap: _openSearch,
+        scale: 0.985,
         child: Container(
-          height: 42,
-          padding: const EdgeInsets.symmetric(horizontal: 14),
+          height: 36,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
           decoration: BoxDecoration(
             color: AppColors.bgCard,
-            borderRadius: BorderRadius.circular(21),
+            borderRadius: BorderRadius.circular(18),
             border: Border.all(color: AppColors.border),
           ),
           child: Row(
             children: [
-              Icon(Icons.search, size: 18, color: AppColors.text3),
-              SizedBox(width: 8),
+              Icon(Icons.search, size: 17, color: AppColors.text3),
+              const SizedBox(width: 8),
               Expanded(
                 child: Text(
                   '搜索歌曲、歌手、专辑',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 13, color: AppColors.text3),
+                  style: TextStyle(
+                    fontSize: DiscoverStyle.fontBody,
+                    color: AppColors.text3,
+                  ),
                 ),
               ),
             ],
@@ -916,158 +1049,75 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _bannerSection(List<MusicCollection> items) {
-    return Column(
-      children: [
-        SizedBox(
-          height: 168,
-          child: PageView.builder(
-            controller: _bannerController,
-            itemCount: items.length,
-            onPageChanged: (index) => setState(() => _bannerIndex = index),
-            itemBuilder: (context, index) {
-              final item = items[index];
-              return Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 5),
-                child: _BannerCard(
-                  item: item,
-                  onTap: () => _openCollection(
-                      item, 'api/external/toplist-detail', '排行榜'),
-                ),
-              );
-            },
-          ),
-        ),
-        const SizedBox(height: 10),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            for (var i = 0; i < items.length; i++)
-              AnimatedContainer(
-                duration: const Duration(milliseconds: 220),
-                width: i == _bannerIndex ? 16 : 6,
-                height: 6,
-                margin: const EdgeInsets.symmetric(horizontal: 3),
-                decoration: BoxDecoration(
-                  color: i == _bannerIndex ? AppColors.accent : AppColors.text3,
-                  borderRadius: BorderRadius.circular(3),
-                ),
-              ),
-          ],
-        ),
-        const SizedBox(height: 8),
-      ],
-    );
-  }
-
+  /// [dense] is the discover-feed flavour from the redesign: a 13px caption
+  /// row with the link flush to the 16px page margin. The "我的" page keeps the
+  /// taller default.
   Widget _sectionHeader(String title,
-      {String? trailing, VoidCallback? onTap, Widget? action}) {
+      {String? trailing,
+      VoidCallback? onTap,
+      Widget? action,
+      bool dense = false}) {
+    final height = dense ? 24.0 : 32.0;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
-      child: Row(
-        children: [
-          Container(
-            width: 3,
-            height: 15,
-            decoration: BoxDecoration(
-              gradient: kAccentGradient,
-              borderRadius: BorderRadius.circular(2),
-            ),
-          ),
-          const SizedBox(width: 8),
-          Text(
-            title,
-            style: TextStyle(
-              fontSize: 17,
-              fontWeight: FontWeight.w700,
-              color: AppColors.text,
-            ),
-          ),
-          const Spacer(),
-          if (trailing != null)
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: onTap,
-              child: Padding(
-                // Give the link a comfortable tap target without shifting the
-                // baseline of the section title.
-                padding: EdgeInsets.symmetric(
-                  vertical: onTap == null ? 0 : 6,
-                  horizontal: onTap == null ? 0 : 2,
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      trailing,
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: AppColors.text2,
-                      ),
-                    ),
-                    if (onTap != null)
-                      Icon(
-                        Icons.chevron_right_rounded,
-                        size: 15,
-                        color: AppColors.text3,
-                      ),
-                  ],
-                ),
+      padding: dense
+          ? const EdgeInsets.fromLTRB(16, 14, 16, 0)
+          : const EdgeInsets.fromLTRB(20, 18, 16, 10),
+      child: SizedBox(
+        height: height,
+        child: Row(
+          children: [
+            Container(
+              width: 2,
+              height: dense ? 12 : 13,
+              decoration: BoxDecoration(
+                gradient: kAccentGradient,
+                borderRadius: BorderRadius.circular(1),
               ),
             ),
-          if (action != null) ...[
-            const SizedBox(width: 8),
-            action,
-          ],
-        ],
-      ),
-    );
-  }
-
-  Widget _toplistRow(ToplistGroup group) {
-    if (group.items.isEmpty) return const SizedBox.shrink();
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(20, 2, 20, 10),
-          child: Text(
-            group.title,
-            style: TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-              color: AppColors.text2,
+            SizedBox(width: dense ? 6 : 8),
+            Text(
+              title,
+              style: TextStyle(
+                fontSize: dense ? 13 : DiscoverStyle.fontSection,
+                fontWeight: dense ? FontWeight.w500 : FontWeight.w600,
+                color: AppColors.text,
+              ),
             ),
-          ),
+            const Spacer(),
+            if (trailing != null)
+              Pressable(
+                onTap: onTap,
+                scale: 0.94,
+                child: Container(
+                  height: height,
+                  padding: EdgeInsets.symmetric(horizontal: dense ? 0 : 4),
+                  alignment: Alignment.center,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        trailing,
+                        style: TextStyle(
+                          fontSize: DiscoverStyle.fontCaption,
+                          color: AppColors.text3,
+                        ),
+                      ),
+                      if (onTap != null)
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          size: 15,
+                          color: AppColors.text3,
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            if (action != null) ...[
+              const SizedBox(width: 2),
+              action,
+            ],
+          ],
         ),
-        SizedBox(
-          height: 154,
-          child: ListView.separated(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 20),
-            itemCount: group.items.length,
-            separatorBuilder: (_, __) => const SizedBox(width: 12),
-            itemBuilder: (context, index) {
-              final item = group.items[index];
-              return _ToplistTile(
-                item: item,
-                onTap: () =>
-                    _openCollection(item, 'api/external/toplist-detail', '排行榜'),
-              );
-            },
-          ),
-        ),
-        const SizedBox(height: 12),
-      ],
-    );
-  }
-
-  Widget _loadingTip(String text) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 24),
-      child: Center(
-        child:
-            Text(text, style: TextStyle(fontSize: 13, color: AppColors.text2)),
       ),
     );
   }
@@ -1549,19 +1599,7 @@ class _HomeScreenState extends State<HomeScreen> {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
       child: GestureDetector(
-        onTap: () async {
-          await Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (_) => DailyRecommendScreen(
-                api: _api,
-                platform: _currentPlatform,
-                recentPlays: context.read<PlayerState>().recentPlays,
-                initialLimit: _recommendLimit,
-              ),
-            ),
-          );
-          _refreshRecommendLimit();
-        },
+        onTap: _openDailyRecommend,
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
           decoration: BoxDecoration(
@@ -2144,211 +2182,6 @@ class _HomeScreenState extends State<HomeScreen> {
 }
 
 // ---- Cards -----------------------------------------------------------------
-
-class _BannerCard extends StatelessWidget {
-  final MusicCollection item;
-  final VoidCallback onTap;
-
-  const _BannerCard({required this.item, required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(20),
-          boxShadow: const [
-            BoxShadow(
-              color: Color(0x59000000),
-              blurRadius: 22,
-              offset: Offset(0, 10),
-            ),
-          ],
-        ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(20),
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              CoverImage(url: item.artwork),
-              const DecoratedBox(
-                  decoration: BoxDecoration(gradient: kCoverFade)),
-              Positioned(
-                left: 16,
-                right: 16,
-                bottom: 14,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    if (item.platform.isNotEmpty)
-                      Container(
-                        margin: const EdgeInsets.only(bottom: 6),
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 3),
-                        decoration: BoxDecoration(
-                          color: Colors.white.withValues(alpha: 0.18),
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Text(
-                          item.platform,
-                          style: const TextStyle(
-                            fontSize: 10,
-                            color: Colors.white,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    Text(
-                      item.title.isEmpty ? '热门推荐' : item.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w800,
-                        color: Colors.white,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      item.playCount > 0
-                          ? '${formatCount(item.playCount)} 次播放'
-                          : '点击查看榜单',
-                      style: const TextStyle(
-                          fontSize: 11, color: Color(0xCCFFFFFF)),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _ToplistTile extends StatelessWidget {
-  final MusicCollection item;
-  final VoidCallback onTap;
-
-  const _ToplistTile({required this.item, required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: SizedBox(
-        width: 104,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(14),
-              child: CoverImage(url: item.artwork, width: 104, height: 104),
-            ),
-            const SizedBox(height: 7),
-            Text(
-              item.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w500,
-                color: AppColors.text,
-              ),
-            ),
-            const SizedBox(height: 2),
-            Text(
-              item.playCount > 0
-                  ? '${formatCount(item.playCount)} 次播放'
-                  : '实时榜单',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 10, color: AppColors.text3),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _SheetTile extends StatelessWidget {
-  final MusicCollection sheet;
-  final VoidCallback onTap;
-
-  const _SheetTile({required this.sheet, required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Expanded(
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(14),
-                  child: CoverImage(url: sheet.artwork),
-                ),
-                const Positioned(
-                  left: 0,
-                  right: 0,
-                  bottom: 0,
-                  height: 42,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(gradient: kCoverFade),
-                  ),
-                ),
-                if (sheet.playCount > 0)
-                  Positioned(
-                    top: 6,
-                    right: 6,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 7, vertical: 3),
-                      decoration: BoxDecoration(
-                        color: const Color(0x8C000000),
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Icon(Icons.headphones,
-                              size: 10, color: Colors.white),
-                          const SizedBox(width: 3),
-                          Text(
-                            formatCount(sheet.playCount),
-                            style: const TextStyle(
-                                fontSize: 10, color: Colors.white),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 7),
-          Text(
-            sheet.title,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 12,
-              height: 1.35,
-              color: AppColors.text,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
 
 /// Statistic tile used on the "我的" page, styled after mainstream players:
 /// a pastel icon block with stacked plates plus label and count.

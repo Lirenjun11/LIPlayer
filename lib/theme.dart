@@ -10,7 +10,9 @@ class AppColors {
   static Color accent2 = const Color(0xFF9B51E0);
   static Color text = const Color(0xFFF3F5F9);
   static Color text2 = const Color(0xFF9AA1AE);
-  static Color text3 = const Color(0xFF5A616D);
+  // Caption grey. The old #5A616D only reached 3.2:1 against the page
+  // background, which is below AA for 11px text.
+  static Color text3 = const Color(0xFF6E7684);
   static Color border = const Color(0xFF1F232D);
 
   static bool isDark = true;
@@ -24,7 +26,7 @@ class AppColors {
       bgCard2 = const Color(0xFF1D2029);
       text = const Color(0xFFF3F5F9);
       text2 = const Color(0xFF9AA1AE);
-      text3 = const Color(0xFF5A616D);
+      text3 = const Color(0xFF6E7684);
       border = const Color(0xFF1F232D);
     } else {
       bg = const Color(0xFFF5F6FA);
@@ -32,7 +34,7 @@ class AppColors {
       bgCard2 = const Color(0xFFEDEFF5);
       text = const Color(0xFF15171C);
       text2 = const Color(0xFF6B7280);
-      text3 = const Color(0xFF9AA1AE);
+      text3 = const Color(0xFF7E8794);
       border = const Color(0xFFE3E6EC);
     }
   }
