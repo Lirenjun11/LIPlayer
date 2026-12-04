@@ -731,10 +731,27 @@ class _HomeScreenState extends State<HomeScreen> {
     final rest = _sheets.length > 1
         ? _sheets.sublist(1)
         : const <MusicCollection>[];
+    // 标题与搜索框固定在顶部；搜索框以下的内容在剩余高度里滚动。
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _discoverHeader(),
+        _searchEntry(),
+        Expanded(child: _discoverFeed(hero, entries, featured, rest)),
+      ],
+    );
+  }
+
+  /// Everything below the search box: quick entries, hero, toplists and the
+  /// playlist preview.
+  Widget _discoverFeed(
+    (MusicCollection, String)? hero,
+    List<ToplistEntry> entries,
+    MusicCollection? featured,
+    List<MusicCollection> rest,
+  ) {
     return CustomScrollView(
       slivers: [
-        SliverToBoxAdapter(child: _discoverHeader()),
-        SliverToBoxAdapter(child: _searchEntry()),
         SliverToBoxAdapter(child: _quickEntries()),
         if (hero != null)
           SliverToBoxAdapter(
